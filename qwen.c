@@ -160,7 +160,8 @@ static float f16_to_f32(uint16_t h) {
 #  endif
 #elif defined(__x86_64__) || defined(_M_X64)
 #  include <immintrin.h>
-   static int cpu_has_avx2(void) { return __builtin_cpu_supports("avx2"); }
+   static int cpu_has_avx512(void) { return __builtin_cpu_supports("avx512f"); }
+   static int cpu_has_avx2(void)   { return __builtin_cpu_supports("avx2"); }
 #endif
 
 typedef void (*matmul_fn_t)(float*, const float*, const uint16_t*, int, int);
@@ -199,6 +200,31 @@ static void matmul_neon(float *out, const float *x, const uint16_t *W, int n, in
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
+// --- AVX-512F: load 16×f16 → _mm512_cvtph_ps → fma, unrolled ×4 = 64 elements/iter ---
+__attribute__((target("avx512f")))
+static void matmul_avx512(float *out, const float *x, const uint16_t *W, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        const uint16_t *row = W + (size_t)i * n;
+        __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(),
+               s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+        int j = 0;
+        for (; j <= n - 64; j += 64) {
+            s0 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j   ),
+                     _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(row+j   ))), s0);
+            s1 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+16),
+                     _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(row+j+16))), s1);
+            s2 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+32),
+                     _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(row+j+32))), s2);
+            s3 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+48),
+                     _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(row+j+48))), s3);
+        }
+        s0 = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+        float acc = _mm512_reduce_add_ps(s0);
+        for (; j < n; j++) acc += x[j] * f16_to_f32(row[j]);
+        out[i] = acc;
+    }
+}
+
 // --- AVX2+F16C: load 8×f16 → _mm256_cvtph_ps → fma, unrolled ×4 = 32 elements/iter ---
 static void matmul_avx2(float *out, const float *x, const uint16_t *W, int n, int d) {
     for (int i = 0; i < d; i++) {
@@ -232,7 +258,8 @@ static void cpu_init(void) {
 #if defined(__aarch64__)
     if (cpu_has_neon()) { matmul_dispatch = matmul_neon;   printf("matmul: NEON\n");   return; }
 #elif defined(__x86_64__) || defined(_M_X64)
-    if (cpu_has_avx2()) { matmul_dispatch = matmul_avx2;   printf("matmul: AVX2\n");   return; }
+    if (cpu_has_avx512()) { matmul_dispatch = matmul_avx512; printf("matmul: AVX-512\n"); return; }
+    if (cpu_has_avx2())   { matmul_dispatch = matmul_avx2;   printf("matmul: AVX2\n");   return; }
 #endif
     matmul_dispatch = matmul_scalar;
     printf("matmul: scalar\n");
