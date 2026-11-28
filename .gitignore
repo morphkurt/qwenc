@@ -1,0 +1,5 @@
+qwen2.5-*.bin
+qwen
+moderate_embeddings*.npz
+__pycache__/
+*.pyc

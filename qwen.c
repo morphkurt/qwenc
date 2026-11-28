@@ -1,0 +1,830 @@
+// qwen.c -- Qwen2 inference in pure C, no external dependencies
+// All matmul done on CPU. Only uses stdio/stdlib/string/math/stdint.
+//
+// Build:  make
+// Export: python3 export.py qwen2.5-0.5b.bin
+// Run:    ./qwen qwen2.5-0.5b.bin "Once upon a time" 0.0 200
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <stdint.h>
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int dim, hidden_dim;
+    int n_layers, n_heads, n_kv_heads;
+    int vocab_size, seq_len, head_size;
+} Config;
+
+typedef struct {
+    uint16_t *embed;     // (vocab_size, dim)
+    uint16_t *rms_att;   // (n_layers, dim)
+    uint16_t *wq, *bq;   // (n_layers, QD, dim),   (n_layers, QD)
+    uint16_t *wk, *bk;   // (n_layers, KVD, dim),  (n_layers, KVD)
+    uint16_t *wv, *bv;   // (n_layers, KVD, dim),  (n_layers, KVD)
+    uint16_t *wo;        // (n_layers, dim, QD)
+    uint16_t *rms_ffn;   // (n_layers, dim)
+    uint16_t *w_gate;    // (n_layers, hidden_dim, dim)
+    uint16_t *w_up;      // (n_layers, hidden_dim, dim)
+    uint16_t *w_down;    // (n_layers, dim, hidden_dim)
+    uint16_t *rms_final; // (dim,)
+    uint16_t *lm_head;   // (vocab_size, dim)
+} Weights;
+
+typedef struct {
+    float *x, *xb, *xb2;    // (dim,) each
+    float *q, *k, *v;        // (QD,), (KVD,), (KVD,)
+    float *att;              // (n_heads, seq_len)
+    float *hb, *hb2;         // (hidden_dim,) each
+    float *logits;           // (vocab_size,)
+    float *k_cache;          // (n_layers, seq_len, KVD)
+    float *v_cache;          // (n_layers, seq_len, KVD)
+} RunState;
+
+// ---------------------------------------------------------------------------
+// Tokenizer — greedy longest-match with FNV-1a hash table
+// ---------------------------------------------------------------------------
+
+#define TOK_HT 262144u   // must be power of 2
+
+typedef struct TokEntry { char *key; int klen, id; struct TokEntry *next; } TokEntry;
+
+typedef struct {
+    char   **vocab;
+    int     *vlens;
+    int      vocab_size;
+    TokEntry **ht;
+    int      bos_id, eos_id;
+} Tokenizer;
+
+static uint32_t fnv1a(const char *s, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+    return h;
+}
+
+static void tok_insert(Tokenizer *t, const char *s, int len, int id) {
+    uint32_t slot = fnv1a(s, len) & (TOK_HT - 1);
+    TokEntry *e = malloc(sizeof(TokEntry));
+    e->key = malloc(len); memcpy(e->key, s, len);
+    e->klen = len; e->id = id;
+    e->next = t->ht[slot]; t->ht[slot] = e;
+}
+
+static int tok_lookup(Tokenizer *t, const char *s, int len) {
+    uint32_t slot = fnv1a(s, len) & (TOK_HT - 1);
+    for (TokEntry *e = t->ht[slot]; e; e = e->next)
+        if (e->klen == len && memcmp(e->key, s, len) == 0) return e->id;
+    return -1;
+}
+
+static int encode(Tokenizer *tok, const char *text, int *out, int max_out) {
+    int n = 0, tlen = (int)strlen(text), i = 0;
+    while (i < tlen && n < max_out) {
+        int best_id = -1, best_len = 0;
+        int lim = (tlen - i) < 64 ? (tlen - i) : 64;
+        for (int l = lim; l >= 1; l--) {
+            int id = tok_lookup(tok, text + i, l);
+            if (id >= 0) { best_id = id; best_len = l; break; }
+        }
+        if (best_id < 0) {
+            // fall back to explicit byte token <0xNN>
+            char hex[7];
+            snprintf(hex, 7, "<0x%02X>", (uint8_t)text[i]);
+            best_id = tok_lookup(tok, hex, 6);
+            best_len = 1;
+        }
+        if (best_id >= 0) out[n++] = best_id;
+        i += (best_len > 0) ? best_len : 1;
+    }
+    return n;
+}
+
+static void decode_token(Tokenizer *tok, int id, char *buf, int bsz) {
+    if (id < 0 || id >= tok->vocab_size) { buf[0] = '\0'; return; }
+    int cp = tok->vlens[id] < bsz - 1 ? tok->vlens[id] : bsz - 1;
+    memcpy(buf, tok->vocab[id], cp); buf[cp] = '\0';
+}
+
+// ---------------------------------------------------------------------------
+// float16 → float32 (pure bit manipulation, no libs)
+// ---------------------------------------------------------------------------
+
+static float f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            // subnormal: normalise
+            exp = 1;
+            while (!(mant & 0x400)) { mant <<= 1; exp--; }
+            mant &= 0x3ff;
+            f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | (0xffu << 23) | (mant << 13); // inf / nan
+    } else {
+        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float r; memcpy(&r, &f, 4); return r;
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// CPU feature detection + runtime dispatch (FFmpeg-style function pointers)
+// ---------------------------------------------------------------------------
+
+#if defined(__aarch64__)
+#  include <arm_neon.h>
+#  if defined(__APPLE__)
+#    include <sys/sysctl.h>
+     static int cpu_has_neon(void) { return 1; } // all Apple Silicon
+#  else
+#    include <sys/auxv.h>
+#    ifndef HWCAP_ASIMD
+#      define HWCAP_ASIMD (1 << 1)
+#    endif
+     static int cpu_has_neon(void) {
+         return (getauxval(AT_HWCAP) & HWCAP_ASIMD) != 0;
+     }
+#  endif
+#elif defined(__x86_64__) || defined(_M_X64)
+#  include <immintrin.h>
+   static int cpu_has_avx2(void) { return __builtin_cpu_supports("avx2"); }
+#endif
+
+typedef void (*matmul_fn_t)(float*, const float*, const uint16_t*, int, int);
+static matmul_fn_t matmul_dispatch = NULL;  // set by cpu_init()
+
+// --- scalar fallback: dequant f16→f32 on the fly ---
+static void matmul_scalar(float *out, const float *x, const uint16_t *W, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        float v = 0.0f;
+        const uint16_t *row = W + (size_t)i * n;
+        for (int j = 0; j < n; j++) v += x[j] * f16_to_f32(row[j]);
+        out[i] = v;
+    }
+}
+
+#if defined(__aarch64__)
+// --- NEON: load 4×f16 → widen to f32 → vfma, unrolled ×4 = 16 elements/iter ---
+static void matmul_neon(float *out, const float *x, const uint16_t *W, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        const uint16_t *row = W + (size_t)i * n;
+        float32x4_t s0 = vdupq_n_f32(0), s1 = vdupq_n_f32(0),
+                    s2 = vdupq_n_f32(0), s3 = vdupq_n_f32(0);
+        int j = 0;
+        for (; j <= n - 16; j += 16) {
+            s0 = vfmaq_f32(s0, vld1q_f32(x+j   ), vcvt_f32_f16(vld1_f16((const float16_t*)(row+j   ))));
+            s1 = vfmaq_f32(s1, vld1q_f32(x+j+4 ), vcvt_f32_f16(vld1_f16((const float16_t*)(row+j+4 ))));
+            s2 = vfmaq_f32(s2, vld1q_f32(x+j+8 ), vcvt_f32_f16(vld1_f16((const float16_t*)(row+j+8 ))));
+            s3 = vfmaq_f32(s3, vld1q_f32(x+j+12), vcvt_f32_f16(vld1_f16((const float16_t*)(row+j+12))));
+        }
+        s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+        float acc = vaddvq_f32(s0);
+        for (; j < n; j++) acc += x[j] * f16_to_f32(row[j]);
+        out[i] = acc;
+    }
+}
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+// --- AVX2+F16C: load 8×f16 → _mm256_cvtph_ps → fma, unrolled ×4 = 32 elements/iter ---
+static void matmul_avx2(float *out, const float *x, const uint16_t *W, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        const uint16_t *row = W + (size_t)i * n;
+        __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(),
+               s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j <= n - 32; j += 32) {
+            __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row+j   )));
+            __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row+j+8 )));
+            __m256 w2 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row+j+16)));
+            __m256 w3 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row+j+24)));
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x+j   ), w0, s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(x+j+8 ), w1, s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(x+j+16), w2, s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(x+j+24), w3, s3);
+        }
+        s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+        __m128 h = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+        h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_add_ss(h, _mm_movehdup_ps(h));
+        float acc = _mm_cvtss_f32(h);
+        for (; j < n; j++) acc += x[j] * f16_to_f32(row[j]);
+        out[i] = acc;
+    }
+}
+#endif
+
+static void cpu_init(void) {
+    if (getenv("SCALAR")) { matmul_dispatch = matmul_scalar; printf("matmul: scalar\n"); return; }
+#if defined(__aarch64__)
+    if (cpu_has_neon()) { matmul_dispatch = matmul_neon;   printf("matmul: NEON\n");   return; }
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_avx2()) { matmul_dispatch = matmul_avx2;   printf("matmul: AVX2\n");   return; }
+#endif
+    matmul_dispatch = matmul_scalar;
+    printf("matmul: scalar\n");
+}
+
+// Single call site — no ifdefs in business logic
+static inline void matmul(float *out, const float *x, const uint16_t *W, int n, int d) {
+    matmul_dispatch(out, x, W, n, d);
+}
+
+// ---------------------------------------------------------------------------
+// Math primitives
+// ---------------------------------------------------------------------------
+
+static void rmsnorm(float *o, const float *x, const uint16_t *w, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / (float)n + 1e-6f);
+    for (int i = 0; i < n; i++) o[i] = f16_to_f32(w[i]) * ss * x[i];
+}
+
+static void softmax(float *x, int n) {
+    float m = x[0];
+    for (int i = 1; i < n; i++) if (x[i] > m) m = x[i];
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) { x[i] = expf(x[i] - m); s += x[i]; }
+    for (int i = 0; i < n; i++) x[i] /= s;
+}
+
+// In-place RoPE on a head-concatenated buffer (n_heads × head_size).
+// Qwen2 uses split pairing: x[i] paired with x[i+half], not adjacent x[2i]/x[2i+1].
+static void rope(float *v, int pos, int n_heads, int head_size, float theta) {
+    int half = head_size / 2;
+    for (int h = 0; h < n_heads; h++) {
+        float *vh = v + h * head_size;
+        for (int i = 0; i < half; i++) {
+            float f   = 1.0f / powf(theta, 2.0f * i / head_size);
+            float ang = pos * f;
+            float c   = cosf(ang), s = sinf(ang);
+            float v0  = vh[i], v1 = vh[i + half];
+            vh[i]        = v0 * c - v1 * s;
+            vh[i + half] = v0 * s + v1 * c;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transformer forward pass
+// ---------------------------------------------------------------------------
+
+static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos, int embed_only) {
+    const int D   = cfg->dim;
+    const int HD  = cfg->hidden_dim;
+    const int NL  = cfg->n_layers;
+    const int NH  = cfg->n_heads;
+    const int NKV = cfg->n_kv_heads;
+    const int HS  = cfg->head_size;
+    const int QD  = NH * HS;
+    const int KVD = NKV * HS;
+    const int KVM = NH / NKV;         // GQA ratio: query heads per kv head
+
+    // 1. Token embedding lookup — convert f16 row to f32
+    const uint16_t *emb = w->embed + (size_t)token * D;
+    for (int i = 0; i < D; i++) s->x[i] = f16_to_f32(emb[i]);
+
+    for (int l = 0; l < NL; l++) {
+
+        // --- Attention sub-layer ---
+        rmsnorm(s->xb, s->x, w->rms_att + (size_t)l * D, D);
+
+        // QKV projections
+        matmul(s->q, s->xb, w->wq + (size_t)l * QD  * D, D, QD);
+        matmul(s->k, s->xb, w->wk + (size_t)l * KVD * D, D, KVD);
+        matmul(s->v, s->xb, w->wv + (size_t)l * KVD * D, D, KVD);
+
+        // Add QKV biases (Qwen2 uses biases on Q, K, V)
+        const uint16_t *bq = w->bq + (size_t)l * QD;
+        const uint16_t *bk = w->bk + (size_t)l * KVD;
+        const uint16_t *bv = w->bv + (size_t)l * KVD;
+        for (int i = 0; i < QD;  i++) s->q[i] += f16_to_f32(bq[i]);
+        for (int i = 0; i < KVD; i++) s->k[i] += f16_to_f32(bk[i]);
+        for (int i = 0; i < KVD; i++) s->v[i] += f16_to_f32(bv[i]);
+
+        // RoPE (theta = 1e6 for Qwen2)
+        rope(s->q, pos, NH,  HS, 1000000.0f);
+        rope(s->k, pos, NKV, HS, 1000000.0f);
+
+        // Store into KV cache
+        size_t kv_off = ((size_t)l * cfg->seq_len + pos) * KVD;
+        memcpy(s->k_cache + kv_off, s->k, KVD * sizeof(float));
+        memcpy(s->v_cache + kv_off, s->v, KVD * sizeof(float));
+
+        // Multi-head attention with GQA
+        memset(s->xb, 0, D * sizeof(float));
+        float scale = 1.0f / sqrtf((float)HS);
+
+        for (int h = 0; h < NH; h++) {
+            float *qh   = s->q  + h * HS;
+            float *atth = s->att + h * cfg->seq_len;
+            int    kv_h = h / KVM;
+
+            // Dot-product scores
+            for (int t = 0; t <= pos; t++) {
+                const float *kt = s->k_cache +
+                    ((size_t)l * cfg->seq_len + t) * KVD + kv_h * HS;
+                float sc = 0.0f;
+                for (int i = 0; i < HS; i++) sc += qh[i] * kt[i];
+                atth[t] = sc * scale;
+            }
+            softmax(atth, pos + 1);
+
+            // Weighted sum of values
+            float *out_h = s->xb + h * HS;
+            for (int t = 0; t <= pos; t++) {
+                const float *vt = s->v_cache +
+                    ((size_t)l * cfg->seq_len + t) * KVD + kv_h * HS;
+                float a = atth[t];
+                for (int i = 0; i < HS; i++) out_h[i] += a * vt[i];
+            }
+        }
+
+        // Output projection + residual
+        matmul(s->xb2, s->xb, w->wo + (size_t)l * D * QD, QD, D);
+        for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
+
+        // --- FFN sub-layer (SwiGLU) ---
+        rmsnorm(s->xb, s->x, w->rms_ffn + (size_t)l * D, D);
+
+        matmul(s->hb,  s->xb, w->w_gate + (size_t)l * HD * D, D, HD);
+        matmul(s->hb2, s->xb, w->w_up   + (size_t)l * HD * D, D, HD);
+
+        // SwiGLU: silu(gate) * up
+        for (int i = 0; i < HD; i++) {
+            float g  = s->hb[i];
+            s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
+        }
+
+        matmul(s->xb, s->hb, w->w_down + (size_t)l * D * HD, HD, D);
+        for (int i = 0; i < D; i++) s->x[i] += s->xb[i];
+
+    }
+
+    // Final norm
+    rmsnorm(s->x, s->x, w->rms_final, D);
+    if (embed_only) return s->x;
+    matmul(s->logits, s->x, w->lm_head, D, cfg->vocab_size);
+    return s->logits;
+}
+
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
+
+static int argmax(const float *x, int n) {
+    int best = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
+    return best;
+}
+
+static int sample(float *logits, int n, float temp, uint32_t *rng) {
+    for (int i = 0; i < n; i++) logits[i] /= temp;
+    softmax(logits, n);
+    *rng = *rng * 1664525u + 1013904223u;
+    float r = (float)(*rng >> 9) / (float)(1 << 23);
+    float cum = 0.0f;
+    for (int i = 0; i < n; i++) { cum += logits[i]; if (r <= cum) return i; }
+    return n - 1;
+}
+
+// ---------------------------------------------------------------------------
+// Memory helpers
+// ---------------------------------------------------------------------------
+
+static void alloc_state(RunState *s, Config *cfg) {
+    int D = cfg->dim, HD = cfg->hidden_dim;
+    int NH = cfg->n_heads, NKV = cfg->n_kv_heads, HS = cfg->head_size;
+    int KVD = NKV * HS, QD = NH * HS;
+    s->x       = malloc((size_t)D   * sizeof(float));
+    s->xb      = malloc((size_t)D   * sizeof(float));
+    s->xb2     = malloc((size_t)D   * sizeof(float));
+    s->q       = malloc((size_t)QD  * sizeof(float));
+    s->k       = malloc((size_t)KVD * sizeof(float));
+    s->v       = malloc((size_t)KVD * sizeof(float));
+    s->att     = malloc((size_t)NH * cfg->seq_len * sizeof(float));
+    s->hb      = malloc((size_t)HD  * sizeof(float));
+    s->hb2     = malloc((size_t)HD  * sizeof(float));
+    s->logits  = malloc((size_t)cfg->vocab_size * sizeof(float));
+    s->k_cache = calloc((size_t)cfg->n_layers * cfg->seq_len * KVD, sizeof(float));
+    s->v_cache = calloc((size_t)cfg->n_layers * cfg->seq_len * KVD, sizeof(float));
+}
+
+static void free_state(RunState *s) {
+    free(s->x); free(s->xb); free(s->xb2);
+    free(s->q); free(s->k); free(s->v);
+    free(s->att); free(s->hb); free(s->hb2);
+    free(s->logits); free(s->k_cache); free(s->v_cache);
+}
+
+// ---------------------------------------------------------------------------
+// Model file loading
+//
+// Binary format (little-endian):
+//   magic: uint32 = 0x716B656E
+//   version: uint32 = 1
+//   config: 8 × int32  (dim, hidden_dim, n_layers, n_heads, n_kv_heads,
+//                        vocab_size, seq_len, head_size)
+//   weights: float32 arrays in this order:
+//     embed(VS,D), rms_att(NL,D),
+//     wq(NL,QD,D), bq(NL,QD), wk(NL,KVD,D), bk(NL,KVD),
+//     wv(NL,KVD,D), bv(NL,KVD), wo(NL,D,QD),
+//     rms_ffn(NL,D), w_gate(NL,HD,D), w_up(NL,HD,D), w_down(NL,D,HD),
+//     rms_final(D), lm_head(VS,D)
+//   tokenizer:
+//     n_vocab: int32
+//     for each token: len: int32, bytes: char[len]
+//     n_merges: int32
+//     for each merge: left: int32, right: int32   (skipped by greedy encoder)
+//     bos_id: int32, eos_id: int32
+// ---------------------------------------------------------------------------
+
+static int load_model(const char *path, Config *cfg, Weights *w,
+                      Tokenizer *tok, uint16_t **data) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return -1; }
+
+    uint32_t magic, version;
+    if (fread(&magic, 4, 1, f) != 1 || magic != 0x716B656Eu) {
+        fprintf(stderr, "bad magic (expected 0x716B656E)\n");
+        fclose(f); return -1;
+    }
+    if (fread(&version, 4, 1, f) != 1) { fclose(f); return -1; }
+    int is_f16 = (version == 2);
+
+    int32_t hdr[8];
+    fread(hdr, 4, 8, f);
+    cfg->dim        = hdr[0];
+    cfg->hidden_dim = hdr[1];
+    cfg->n_layers   = hdr[2];
+    cfg->n_heads    = hdr[3];
+    cfg->n_kv_heads = hdr[4];
+    cfg->vocab_size = hdr[5];
+    cfg->seq_len    = hdr[6];
+    cfg->head_size  = hdr[7];
+
+    int D   = cfg->dim,       HD  = cfg->hidden_dim;
+    int NL  = cfg->n_layers,  NH  = cfg->n_heads;
+    int NKV = cfg->n_kv_heads, VS = cfg->vocab_size;
+    int HS  = cfg->head_size,  QD = NH * HS, KVD = NKV * HS;
+
+#define S(x) ((size_t)(x))
+    size_t total =
+        S(VS)*D + S(NL)*D +
+        S(NL)*QD*D  + S(NL)*QD  +
+        S(NL)*KVD*D + S(NL)*KVD +
+        S(NL)*KVD*D + S(NL)*KVD +
+        S(NL)*D*QD  + S(NL)*D   +
+        S(NL)*HD*D  + S(NL)*HD*D + S(NL)*D*HD +
+        S(D) + S(VS)*D;
+#undef S
+
+    if (!is_f16) {
+        fprintf(stderr, "only float16 binaries (version=2) supported\n");
+        fclose(f); return -1;
+    }
+
+    *data = malloc(total * sizeof(uint16_t));
+    if (!*data) {
+        fprintf(stderr, "OOM: need ~%zu MB\n", total * 2 / 1024 / 1024);
+        fclose(f); return -1;
+    }
+
+    size_t got = fread(*data, sizeof(uint16_t), total, f);
+    if (got != total) {
+        fprintf(stderr, "short read: got %zu / %zu halfs\n", got, total);
+        free(*data); fclose(f); return -1;
+    }
+
+    uint16_t *p = *data;
+    w->embed     = p; p += (size_t)VS*D;
+    w->rms_att   = p; p += (size_t)NL*D;
+    w->wq        = p; p += (size_t)NL*QD*D;
+    w->bq        = p; p += (size_t)NL*QD;
+    w->wk        = p; p += (size_t)NL*KVD*D;
+    w->bk        = p; p += (size_t)NL*KVD;
+    w->wv        = p; p += (size_t)NL*KVD*D;
+    w->bv        = p; p += (size_t)NL*KVD;
+    w->wo        = p; p += (size_t)NL*D*QD;
+    w->rms_ffn   = p; p += (size_t)NL*D;
+    w->w_gate    = p; p += (size_t)NL*HD*D;
+    w->w_up      = p; p += (size_t)NL*HD*D;
+    w->w_down    = p; p += (size_t)NL*D*HD;
+    w->rms_final = p; p += (size_t)D;
+    w->lm_head   = p;
+
+    // Tokenizer vocab
+    int32_t n_vocab;
+    fread(&n_vocab, 4, 1, f);
+    tok->vocab_size = n_vocab;
+    tok->vocab  = malloc((size_t)n_vocab * sizeof(char*));
+    tok->vlens  = malloc((size_t)n_vocab * sizeof(int));
+    tok->ht     = calloc(TOK_HT, sizeof(TokEntry*));
+
+    for (int i = 0; i < n_vocab; i++) {
+        int32_t slen;
+        fread(&slen, 4, 1, f);
+        tok->vocab[i] = malloc((size_t)slen + 1);
+        fread(tok->vocab[i], 1, (size_t)slen, f);
+        tok->vocab[i][slen] = '\0';
+        tok->vlens[i] = slen;
+        tok_insert(tok, tok->vocab[i], slen, i);
+    }
+
+    // Skip merge rules (not needed for greedy tokenizer)
+    int32_t n_merges;
+    fread(&n_merges, 4, 1, f);
+    fseek(f, (long)n_merges * 8, SEEK_CUR);
+
+    int32_t bos, eos;
+    fread(&bos, 4, 1, f);
+    fread(&eos, 4, 1, f);
+    tok->bos_id = bos;
+    tok->eos_id = eos;
+
+    fclose(f);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Content moderation classifier
+// ---------------------------------------------------------------------------
+
+#define MOD_MAGIC   0x6D6F6472u
+#define MOD_MAX_CATS 16
+
+typedef struct {
+    int    n_cats;
+    int    n_feat;
+    char   names[MOD_MAX_CATS][32];
+    float *weights[MOD_MAX_CATS];  // each malloc'd as float[n_feat]
+    float  bias[MOD_MAX_CATS];
+} Moderator;
+
+static int load_moderator(const char *path, Moderator *mod) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    uint32_t magic; fread(&magic, 4, 1, f);
+    if (magic != MOD_MAGIC) { fclose(f); return -1; }
+
+    int32_t n_feat, n_bin, n_cats;
+    fread(&n_feat, 4, 1, f);
+    fread(&n_bin,  4, 1, f);
+    fread(&n_cats, 4, 1, f);
+
+    if (n_cats > MOD_MAX_CATS) { fclose(f); return -1; }
+
+    mod->n_cats = n_cats;
+    mod->n_feat = n_feat;
+    for (int i = 0; i < n_cats; i++) {
+        int32_t nlen; fread(&nlen, 4, 1, f);
+        if (nlen < 0 || nlen >= 32) { fclose(f); return -1; }
+        fread(mod->names[i], 1, (size_t)nlen, f);
+        mod->names[i][nlen] = '\0';
+        mod->weights[i] = malloc((size_t)n_feat * sizeof(float));
+        fread(mod->weights[i], 4, (size_t)n_feat, f);
+        fread(&mod->bias[i],   4, 1,   f);
+    }
+    fclose(f);
+    return 0;
+}
+
+static void moderate_message(const char *text,
+                              Config *cfg, Weights *w,
+                              Tokenizer *tok, Moderator *mod) {
+    RunState ms;
+    alloc_state(&ms, cfg);
+
+    int tokens[2048];
+    int np = encode(tok, text, tokens, 2047);
+
+    int D = cfg->dim;
+    float *accum = calloc((size_t)D, sizeof(float));
+
+    // Accumulate hidden states for mean-pooling
+    for (int i = 0; i < np && i < cfg->seq_len; i++) {
+        float *h = forward(cfg, w, &ms, tokens[i], i, 1);
+        for (int d = 0; d < D; d++) accum[d] += h[d];
+    }
+    // Mean-pool
+    for (int d = 0; d < D; d++) accum[d] /= (float)(np > 0 ? np : 1);
+
+    // L2-normalize
+    float norm = 0;
+    for (int d = 0; d < D; d++) norm += accum[d] * accum[d];
+    norm = sqrtf(norm + 1e-9f);
+    for (int d = 0; d < D; d++) accum[d] /= norm;
+
+    // Per-category logistic scores
+    int any = 0;
+    for (int c = 0; c < mod->n_cats; c++) {
+        float dot = mod->bias[c];
+        for (int d = 0; d < D; d++) dot += mod->weights[c][d] * accum[d];
+        float score = 1.0f / (1.0f + expf(-dot));
+        if (score >= 0.3f) {
+            if (!any) { printf("  Moderation flags:\n"); any = 1; }
+            printf("    %-20s  %.3f\n", mod->names[c], score);
+        }
+    }
+    if (!any) printf("  Moderation: clean\n");
+
+    free(accum);
+    free_state(&ms);
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s model.bin [prompt] [temperature] [steps]\n"
+                        "       %s model.bin                    # interactive chat\n"
+                        "       %s model.bin --moderate         # moderation-only REPL\n"
+                        "       %s model.bin --moderate \"text\"  # score one message\n",
+                        argv[0], argv[0], argv[0], argv[0]);
+        return 1;
+    }
+    const char *model_path  = argv[1];
+    int         mod_only    = (argc >= 3 && strcmp(argv[2], "--moderate") == 0);
+    const char *mod_text    = (mod_only && argc >= 4) ? argv[3] : NULL;
+    int         interactive = (!mod_only && argc == 2);
+    const char *prompt      = (!mod_only && argc > 2) ? argv[2] : NULL;
+    float       temperature = argc > 3 && !mod_only ? atof(argv[3]) : 0.7f;
+    int         max_steps   = argc > 4 && !mod_only ? atoi(argv[4]) : 512;
+
+    Config    cfg;
+    Weights   w;
+    Tokenizer tok;
+    RunState  s;
+    Moderator mod;
+    int       mod_ok = 0;
+    uint16_t *data = NULL;
+
+    cpu_init();
+    printf("loading %s ...\n", model_path);
+    if (load_model(model_path, &cfg, &w, &tok, &data) != 0) return 1;
+    if (load_moderator("moderate.bin", &mod) == 0) {
+        if (mod.n_cats > 0 && mod.n_feat == cfg.dim) {
+            printf("moderation: %d categories loaded (dim=%d)\n", mod.n_cats, mod.n_feat);
+            mod_ok = 1;
+        } else if (mod.n_feat != cfg.dim) {
+            printf("moderation: skipped (classifier dim=%d, model dim=%d — retrain needed)\n",
+                   mod.n_feat, cfg.dim);
+        }
+    }
+    printf("dim=%d  hidden=%d  layers=%d  heads=%d  kv_heads=%d  vocab=%d  seq=%d\n\n",
+           cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads,
+           cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len);
+
+    alloc_state(&s, &cfg);
+
+    // ---- Moderation-only mode ----
+    if (mod_only) {
+        if (!mod_ok) {
+            fprintf(stderr, "error: moderate.bin not loaded or dim mismatch\n");
+            return 1;
+        }
+        if (mod_text) {
+            // Single message passed on command line
+            moderate_message(mod_text, &cfg, &w, &tok, &mod);
+        } else {
+            // Interactive moderation REPL
+            char line[2048];
+            printf("Moderation mode. Type messages to score (blank line to quit).\n\n");
+            while (1) {
+                printf("> ");
+                fflush(stdout);
+                if (!fgets(line, sizeof(line), stdin)) break;
+                line[strcspn(line, "\n")] = '\0';
+                if (line[0] == '\0') break;
+                moderate_message(line, &cfg, &w, &tok, &mod);
+                printf("\n");
+            }
+        }
+        free_state(&s);
+        free(data);
+        return 0;
+    }
+
+    uint32_t rng = (uint32_t)time(NULL);
+
+    // ----------------------------------------------------------------
+    // generate(): encode turn_text starting at *pos, write tokens to
+    // stdout until EOS or max_steps. Returns 1 if EOS was hit.
+    // ----------------------------------------------------------------
+    #define GENERATE(turn_text, _max_steps, _temp) do {                      \
+        int _tokens[4096];                                                    \
+        int _np = encode(&tok, (turn_text), _tokens, 4095);                  \
+        int _next = 0, _done = 0;                                             \
+        for (; pos < cfg.seq_len; pos++) {                                    \
+            int _cur    = (pos < pos_base + _np) ? _tokens[pos - pos_base]   \
+                                                  : _next;                   \
+            float *_log = forward(&cfg, &w, &s, _cur, pos, 0);               \
+            if (pos < pos_base + _np - 1) continue;                          \
+            _next = (_temp == 0.0f) ? argmax(_log, cfg.vocab_size)           \
+                                    : sample(_log, cfg.vocab_size,            \
+                                             _temp, &rng);                   \
+            if (_next == tok.eos_id) { _done = 1; pos++; break; }            \
+            char _buf[64]; decode_token(&tok, _next, _buf, sizeof(_buf));    \
+            printf("%s", _buf); fflush(stdout);                               \
+            if (++_done >= (_max_steps)) { _done = 0; pos++; break; }        \
+        }                                                                     \
+        pos_base = pos;                                                       \
+    } while(0)
+
+    if (interactive) {
+        // ---- Interactive multi-turn chat ----
+        // Prime with system prompt; KV cache keeps full history.
+        int pos = 0, pos_base = 0;
+        char sys_turn[256];
+        snprintf(sys_turn, sizeof(sys_turn),
+                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+        {
+            int _tokens[4096];
+            int _np = encode(&tok, sys_turn, _tokens, 4095);
+            for (int i = 0; i < _np && pos < cfg.seq_len; i++, pos++)
+                forward(&cfg, &w, &s, _tokens[i], pos, 0);
+            pos_base = pos;
+        }
+
+        printf("Chat ready. Type your message (blank line to quit).\n\n");
+        char user_input[2048];
+        char turn_buf[4096];
+
+        while (1) {
+            printf("You: ");
+            fflush(stdout);
+            if (!fgets(user_input, sizeof(user_input), stdin)) break;
+            user_input[strcspn(user_input, "\n")] = '\0';
+            if (user_input[0] == '\0') break;
+
+            if (pos >= cfg.seq_len - 64) {
+                printf("\n[context full — resetting]\n\n");
+                memset(s.k_cache, 0,
+                       (size_t)cfg.n_layers * cfg.seq_len *
+                       cfg.n_kv_heads * cfg.head_size * sizeof(float));
+                memset(s.v_cache, 0,
+                       (size_t)cfg.n_layers * cfg.seq_len *
+                       cfg.n_kv_heads * cfg.head_size * sizeof(float));
+                pos = 0; pos_base = 0;
+            }
+
+            snprintf(turn_buf, sizeof(turn_buf),
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+                     user_input);
+
+            if (mod_ok) moderate_message(user_input, &cfg, &w, &tok, &mod);
+
+            printf("Assistant: ");
+            fflush(stdout);
+            GENERATE(turn_buf, max_steps, temperature);
+
+            // Encode and fast-forward the EOS/im_end that closes assistant turn
+            char end_turn[] = "<|im_end|>\n";
+            int _etok[16];
+            int _en = encode(&tok, end_turn, _etok, 15);
+            for (int i = 0; i < _en && pos < cfg.seq_len; i++, pos++)
+                forward(&cfg, &w, &s, _etok[i], pos, 0);
+            pos_base = pos;
+
+            printf("\n\n");
+        }
+    } else {
+        // ---- Single-shot mode (original behaviour) ----
+        int pos = 0, pos_base = 0;
+        printf("%s", prompt);
+        fflush(stdout);
+        GENERATE(prompt, max_steps, temperature);
+        printf("\n");
+    }
+
+    #undef GENERATE
+
+    free_state(&s);
+    free(data);
+    for (int i = 0; i < tok.vocab_size; i++) free(tok.vocab[i]);
+    free(tok.vocab); free(tok.vlens);
+    for (uint32_t i = 0; i < TOK_HT; i++) {
+        for (TokEntry *e = tok.ht[i]; e; ) {
+            TokEntry *nx = e->next; free(e->key); free(e); e = nx;
+        }
+    }
+    free(tok.ht);
+    return 0;
+}
