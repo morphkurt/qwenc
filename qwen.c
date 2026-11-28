@@ -22,6 +22,8 @@ typedef struct {
     int vocab_size, seq_len, head_size;
 } Config;
 
+typedef struct { int8_t *data; float *scales; } Q8Mat;
+
 typedef struct {
     uint16_t *embed;     // (vocab_size, dim)
     uint16_t *rms_att;   // (n_layers, dim)
@@ -35,6 +37,10 @@ typedef struct {
     uint16_t *w_down;    // (n_layers, dim, hidden_dim)
     uint16_t *rms_final; // (dim,)
     uint16_t *lm_head;   // (vocab_size, dim)
+    // int8 quantized (populated if --q8; per-row symmetric quantization)
+    Q8Mat q8_wq, q8_wk, q8_wv, q8_wo;
+    Q8Mat q8_w_gate, q8_w_up, q8_w_down;
+    Q8Mat q8_lm_head;
 } Weights;
 
 typedef struct {
@@ -253,21 +259,82 @@ static void matmul_avx2(float *out, const float *x, const uint16_t *W, int n, in
 }
 #endif
 
-static void cpu_init(void) {
-    if (getenv("SCALAR")) { matmul_dispatch = matmul_scalar; printf("matmul: scalar\n"); return; }
-#if defined(__aarch64__)
-    if (cpu_has_neon()) { matmul_dispatch = matmul_neon;   printf("matmul: NEON\n");   return; }
-#elif defined(__x86_64__) || defined(_M_X64)
-    if (cpu_has_avx512()) { matmul_dispatch = matmul_avx512; printf("matmul: AVX-512\n"); return; }
-    if (cpu_has_avx2())   { matmul_dispatch = matmul_avx2;   printf("matmul: AVX2\n");   return; }
+// --- int8 Q8 matmul kernels (per-row symmetric dequant) ---
+
+typedef void (*matmulq8_fn_t)(float*, const float*, const int8_t*, const float*, int, int);
+static matmulq8_fn_t matmulq8_dispatch = NULL;
+static int g_q8 = 0;
+
+static void matmul_q8_scalar(float *out, const float *x,
+                              const int8_t *W, const float *scales, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        const int8_t *row = W + (size_t)i * n;
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += x[j] * (float)row[j];
+        out[i] = acc * scales[i];
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f")))
+static void matmul_q8_avx512(float *out, const float *x,
+                              const int8_t *W, const float *scales, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        const int8_t *row = W + (size_t)i * n;
+        __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(),
+               s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+        int j = 0;
+        for (; j <= n - 64; j += 64) {
+            __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(row+j   ))));
+            __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(row+j+16))));
+            __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(row+j+32))));
+            __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(row+j+48))));
+            s0 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j   ), w0, s0);
+            s1 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+16), w1, s1);
+            s2 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+32), w2, s2);
+            s3 = _mm512_fmadd_ps(_mm512_loadu_ps(x+j+48), w3, s3);
+        }
+        s0 = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+        float acc = _mm512_reduce_add_ps(s0) * scales[i];
+        for (; j < n; j++) acc += x[j] * (float)row[j] * scales[i];
+        out[i] = acc;
+    }
+}
 #endif
-    matmul_dispatch = matmul_scalar;
+
+static void cpu_init(void) {
+    if (getenv("SCALAR")) {
+        matmul_dispatch = matmul_scalar; matmulq8_dispatch = matmul_q8_scalar;
+        printf("matmul: scalar\n"); return;
+    }
+#if defined(__aarch64__)
+    if (cpu_has_neon()) {
+        matmul_dispatch = matmul_neon; matmulq8_dispatch = matmul_q8_scalar;
+        printf("matmul: NEON\n"); return;
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_avx512()) {
+        matmul_dispatch = matmul_avx512; matmulq8_dispatch = matmul_q8_avx512;
+        printf("matmul: AVX-512\n"); return;
+    }
+    if (cpu_has_avx2()) {
+        matmul_dispatch = matmul_avx2; matmulq8_dispatch = matmul_q8_scalar;
+        printf("matmul: AVX2\n"); return;
+    }
+#endif
+    matmul_dispatch = matmul_scalar; matmulq8_dispatch = matmul_q8_scalar;
     printf("matmul: scalar\n");
 }
 
-// Single call site — no ifdefs in business logic
-static inline void matmul(float *out, const float *x, const uint16_t *W, int n, int d) {
-    matmul_dispatch(out, x, W, n, d);
+// Unified dispatch: fp16 or int8 based on g_q8
+static inline void mm(float *out, const float *x,
+                      const uint16_t *W16, const Q8Mat *m8,
+                      size_t data_off, size_t scale_off,
+                      int n, int d) {
+    if (g_q8)
+        matmulq8_dispatch(out, x, m8->data + data_off, m8->scales + scale_off, n, d);
+    else
+        matmul_dispatch(out, x, W16, n, d);
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +374,49 @@ static void rope(float *v, int pos, int n_heads, int head_size, float theta) {
 }
 
 // ---------------------------------------------------------------------------
+// Weight quantization: fp16 → int8 per-row symmetric
+// ---------------------------------------------------------------------------
+
+static void fp16_to_q8(Q8Mat *m, const uint16_t *src, int rows, int cols) {
+    m->data   = malloc((size_t)rows * cols);
+    m->scales = malloc((size_t)rows * sizeof(float));
+    if (!m->data || !m->scales) { fprintf(stderr, "OOM in fp16_to_q8\n"); exit(1); }
+    for (int r = 0; r < rows; r++) {
+        const uint16_t *row = src + (size_t)r * cols;
+        float maxabs = 0.0f;
+        for (int c = 0; c < cols; c++) {
+            float v = fabsf(f16_to_f32(row[c]));
+            if (v > maxabs) maxabs = v;
+        }
+        float scale = maxabs > 0.0f ? maxabs / 127.0f : 1.0f;
+        m->scales[r] = scale;
+        float inv = 1.0f / scale;
+        for (int c = 0; c < cols; c++) {
+            float v = f16_to_f32(row[c]) * inv;
+            int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+            if (q > 127) q = 127; else if (q < -128) q = -128;
+            m->data[(size_t)r * cols + c] = (int8_t)q;
+        }
+    }
+}
+
+static void quantize_weights(Weights *w, Config *cfg) {
+    int D = cfg->dim, HD = cfg->hidden_dim, NL = cfg->n_layers;
+    int NH = cfg->n_heads, NKV = cfg->n_kv_heads, HS = cfg->head_size;
+    int QD = NH * HS, KVD = NKV * HS, VS = cfg->vocab_size;
+    printf("quantizing to int8...");  fflush(stdout);
+    fp16_to_q8(&w->q8_wq,     w->wq,     NL*QD,  D);
+    fp16_to_q8(&w->q8_wk,     w->wk,     NL*KVD, D);
+    fp16_to_q8(&w->q8_wv,     w->wv,     NL*KVD, D);
+    fp16_to_q8(&w->q8_wo,     w->wo,     NL*D,   QD);
+    fp16_to_q8(&w->q8_w_gate, w->w_gate, NL*HD,  D);
+    fp16_to_q8(&w->q8_w_up,   w->w_up,   NL*HD,  D);
+    fp16_to_q8(&w->q8_w_down, w->w_down, NL*D,   HD);
+    fp16_to_q8(&w->q8_lm_head,w->lm_head,VS,     D);
+    printf(" done\n");
+}
+
+// ---------------------------------------------------------------------------
 // Transformer forward pass
 // ---------------------------------------------------------------------------
 
@@ -331,9 +441,9 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
         rmsnorm(s->xb, s->x, w->rms_att + (size_t)l * D, D);
 
         // QKV projections
-        matmul(s->q, s->xb, w->wq + (size_t)l * QD  * D, D, QD);
-        matmul(s->k, s->xb, w->wk + (size_t)l * KVD * D, D, KVD);
-        matmul(s->v, s->xb, w->wv + (size_t)l * KVD * D, D, KVD);
+        mm(s->q, s->xb, w->wq+(size_t)l*QD*D,  &w->q8_wq,     (size_t)l*QD*D,  (size_t)l*QD,  D, QD);
+        mm(s->k, s->xb, w->wk+(size_t)l*KVD*D, &w->q8_wk,     (size_t)l*KVD*D, (size_t)l*KVD, D, KVD);
+        mm(s->v, s->xb, w->wv+(size_t)l*KVD*D, &w->q8_wv,     (size_t)l*KVD*D, (size_t)l*KVD, D, KVD);
 
         // Add QKV biases (Qwen2 uses biases on Q, K, V)
         const uint16_t *bq = w->bq + (size_t)l * QD;
@@ -382,14 +492,14 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
         }
 
         // Output projection + residual
-        matmul(s->xb2, s->xb, w->wo + (size_t)l * D * QD, QD, D);
+        mm(s->xb2, s->xb, w->wo+(size_t)l*D*QD, &w->q8_wo, (size_t)l*D*QD, (size_t)l*D, QD, D);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
 
         // --- FFN sub-layer (SwiGLU) ---
         rmsnorm(s->xb, s->x, w->rms_ffn + (size_t)l * D, D);
 
-        matmul(s->hb,  s->xb, w->w_gate + (size_t)l * HD * D, D, HD);
-        matmul(s->hb2, s->xb, w->w_up   + (size_t)l * HD * D, D, HD);
+        mm(s->hb,  s->xb, w->w_gate+(size_t)l*HD*D, &w->q8_w_gate, (size_t)l*HD*D, (size_t)l*HD, D, HD);
+        mm(s->hb2, s->xb, w->w_up  +(size_t)l*HD*D, &w->q8_w_up,   (size_t)l*HD*D, (size_t)l*HD, D, HD);
 
         // SwiGLU: silu(gate) * up
         for (int i = 0; i < HD; i++) {
@@ -397,14 +507,14 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
             s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
         }
 
-        matmul(s->xb, s->hb, w->w_down + (size_t)l * D * HD, HD, D);
+        mm(s->xb, s->hb, w->w_down+(size_t)l*D*HD, &w->q8_w_down, (size_t)l*D*HD, (size_t)l*D, HD, D);
         for (int i = 0; i < D; i++) s->x[i] += s->xb[i];
 
     }
 
     // Final norm
     rmsnorm(s->x, s->x, w->rms_final, D);
-    matmul(s->logits, s->x, w->lm_head, D, cfg->vocab_size);
+    mm(s->logits, s->x, w->lm_head, &w->q8_lm_head, 0, 0, D, cfg->vocab_size);
     return s->logits;
 }
 
@@ -594,13 +704,16 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s model.bin [prompt] [temperature] [steps]\n"
                         "       %s model.bin                    # interactive chat\n"
-                        "       %s model.bin --spellcheck       # spell+grammar REPL\n",
-                        argv[0], argv[0], argv[0]);
+                        "       %s model.bin --spellcheck       # spell+grammar REPL\n"
+                        "       %s model.bin --q8               # int8 quantized chat\n",
+                        argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
     const char *model_path  = argv[1];
     int         spellcheck  = (argc >= 3 && strcmp(argv[2], "--spellcheck") == 0);
-    int         interactive = (argc == 2) || spellcheck;
+    int         do_q8       = 0;
+    for (int i = 2; i < argc; i++) if (strcmp(argv[i], "--q8") == 0) do_q8 = 1;
+    int         interactive = (argc == 2) || spellcheck || do_q8;
     const char *prompt      = (!spellcheck && argc > 2) ? argv[2] : NULL;
     float       temperature = spellcheck ? 0.0f : (argc > 3 ? atof(argv[3]) : 0.7f);
     int         max_steps   = argc > 4 ? atoi(argv[4]) : 512;
@@ -619,6 +732,7 @@ int main(int argc, char **argv) {
     cpu_init();
     printf("loading %s ...\n", model_path);
     if (load_model(model_path, &cfg, &w, &tok, &data) != 0) return 1;
+    if (do_q8) { quantize_weights(&w, &cfg); g_q8 = 1; }
     printf("dim=%d  hidden=%d  layers=%d  heads=%d  kv_heads=%d  vocab=%d  seq=%d\n\n",
            cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads,
            cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len);
