@@ -710,13 +710,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *model_path  = argv[1];
-    int         spellcheck  = (argc >= 3 && strcmp(argv[2], "--spellcheck") == 0);
-    int         do_q8       = 0;
-    for (int i = 2; i < argc; i++) if (strcmp(argv[i], "--q8") == 0) do_q8 = 1;
-    int         interactive = (argc == 2) || spellcheck || do_q8;
-    const char *prompt      = (!spellcheck && argc > 2) ? argv[2] : NULL;
-    float       temperature = spellcheck ? 0.0f : (argc > 3 ? atof(argv[3]) : 0.7f);
-    int         max_steps   = argc > 4 ? atoi(argv[4]) : 512;
+    int         spellcheck  = 0, do_q8 = 0;
+    // scan for flags (can appear anywhere after model path)
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--spellcheck") == 0) spellcheck = 1;
+        if (strcmp(argv[i], "--q8")         == 0) do_q8      = 1;
+    }
+    // non-flag args: prompt, temperature, steps
+    const char *prompt = NULL; float temperature = 0.7f; int max_steps = 512;
+    int pos_arg = 0;
+    for (int i = 2; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] == '-') continue;
+        if (pos_arg == 0) { if (!spellcheck) prompt = argv[i]; }
+        else if (pos_arg == 1) temperature = (float)atof(argv[i]);
+        else if (pos_arg == 2) max_steps   = atoi(argv[i]);
+        pos_arg++;
+    }
+    if (spellcheck) temperature = 0.0f;
+    int interactive = (prompt == NULL) || spellcheck;
     const char *sys_prompt  = spellcheck
         ? "You are a spell and grammar checker. When given text, respond with ONLY "
           "the corrected version. No explanation, no 'Here is', no preamble, no "
