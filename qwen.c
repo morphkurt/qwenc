@@ -283,7 +283,7 @@ static void rope(float *v, int pos, int n_heads, int head_size, float theta) {
 // Transformer forward pass
 // ---------------------------------------------------------------------------
 
-static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos, int embed_only) {
+static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) {
     const int D   = cfg->dim;
     const int HD  = cfg->hidden_dim;
     const int NL  = cfg->n_layers;
@@ -377,7 +377,6 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos, 
 
     // Final norm
     rmsnorm(s->x, s->x, w->rms_final, D);
-    if (embed_only) return s->x;
     matmul(s->logits, s->x, w->lm_head, D, cfg->vocab_size);
     return s->logits;
 }
@@ -561,166 +560,36 @@ static int load_model(const char *path, Config *cfg, Weights *w,
 }
 
 // ---------------------------------------------------------------------------
-// Content moderation classifier
-// ---------------------------------------------------------------------------
-
-#define MOD_MAGIC   0x6D6F6472u
-#define MOD_MAX_CATS 16
-
-typedef struct {
-    int    n_cats;
-    int    n_feat;
-    char   names[MOD_MAX_CATS][32];
-    float *weights[MOD_MAX_CATS];  // each malloc'd as float[n_feat]
-    float  bias[MOD_MAX_CATS];
-} Moderator;
-
-static int load_moderator(const char *path, Moderator *mod) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-
-    uint32_t magic; fread(&magic, 4, 1, f);
-    if (magic != MOD_MAGIC) { fclose(f); return -1; }
-
-    int32_t n_feat, n_bin, n_cats;
-    fread(&n_feat, 4, 1, f);
-    fread(&n_bin,  4, 1, f);
-    fread(&n_cats, 4, 1, f);
-
-    if (n_cats > MOD_MAX_CATS) { fclose(f); return -1; }
-
-    mod->n_cats = n_cats;
-    mod->n_feat = n_feat;
-    for (int i = 0; i < n_cats; i++) {
-        int32_t nlen; fread(&nlen, 4, 1, f);
-        if (nlen < 0 || nlen >= 32) { fclose(f); return -1; }
-        fread(mod->names[i], 1, (size_t)nlen, f);
-        mod->names[i][nlen] = '\0';
-        mod->weights[i] = malloc((size_t)n_feat * sizeof(float));
-        fread(mod->weights[i], 4, (size_t)n_feat, f);
-        fread(&mod->bias[i],   4, 1,   f);
-    }
-    fclose(f);
-    return 0;
-}
-
-static void moderate_message(const char *text,
-                              Config *cfg, Weights *w,
-                              Tokenizer *tok, Moderator *mod) {
-    RunState ms;
-    alloc_state(&ms, cfg);
-
-    int tokens[2048];
-    int np = encode(tok, text, tokens, 2047);
-
-    int D = cfg->dim;
-    float *accum = calloc((size_t)D, sizeof(float));
-
-    // Accumulate hidden states for mean-pooling
-    for (int i = 0; i < np && i < cfg->seq_len; i++) {
-        float *h = forward(cfg, w, &ms, tokens[i], i, 1);
-        for (int d = 0; d < D; d++) accum[d] += h[d];
-    }
-    // Mean-pool
-    for (int d = 0; d < D; d++) accum[d] /= (float)(np > 0 ? np : 1);
-
-    // L2-normalize
-    float norm = 0;
-    for (int d = 0; d < D; d++) norm += accum[d] * accum[d];
-    norm = sqrtf(norm + 1e-9f);
-    for (int d = 0; d < D; d++) accum[d] /= norm;
-
-    // Per-category logistic scores
-    int any = 0;
-    for (int c = 0; c < mod->n_cats; c++) {
-        float dot = mod->bias[c];
-        for (int d = 0; d < D; d++) dot += mod->weights[c][d] * accum[d];
-        float score = 1.0f / (1.0f + expf(-dot));
-        if (score >= 0.3f) {
-            if (!any) { printf("  Moderation flags:\n"); any = 1; }
-            printf("    %-20s  %.3f\n", mod->names[c], score);
-        }
-    }
-    if (!any) printf("  Moderation: clean\n");
-
-    free(accum);
-    free_state(&ms);
-}
-
-// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s model.bin [prompt] [temperature] [steps]\n"
-                        "       %s model.bin                    # interactive chat\n"
-                        "       %s model.bin --moderate         # moderation-only REPL\n"
-                        "       %s model.bin --moderate \"text\"  # score one message\n",
-                        argv[0], argv[0], argv[0], argv[0]);
+                        "       %s model.bin                    # interactive chat\n",
+                        argv[0], argv[0]);
         return 1;
     }
     const char *model_path  = argv[1];
-    int         mod_only    = (argc >= 3 && strcmp(argv[2], "--moderate") == 0);
-    const char *mod_text    = (mod_only && argc >= 4) ? argv[3] : NULL;
-    int         interactive = (!mod_only && argc == 2);
-    const char *prompt      = (!mod_only && argc > 2) ? argv[2] : NULL;
-    float       temperature = argc > 3 && !mod_only ? atof(argv[3]) : 0.7f;
-    int         max_steps   = argc > 4 && !mod_only ? atoi(argv[4]) : 512;
+    int         interactive = (argc == 2);
+    const char *prompt      = (argc > 2) ? argv[2] : NULL;
+    float       temperature = argc > 3 ? atof(argv[3]) : 0.7f;
+    int         max_steps   = argc > 4 ? atoi(argv[4]) : 512;
 
     Config    cfg;
     Weights   w;
     Tokenizer tok;
     RunState  s;
-    Moderator mod;
-    int       mod_ok = 0;
     uint16_t *data = NULL;
 
     cpu_init();
     printf("loading %s ...\n", model_path);
     if (load_model(model_path, &cfg, &w, &tok, &data) != 0) return 1;
-    if (load_moderator("moderate.bin", &mod) == 0) {
-        if (mod.n_cats > 0 && mod.n_feat == cfg.dim) {
-            printf("moderation: %d categories loaded (dim=%d)\n", mod.n_cats, mod.n_feat);
-            mod_ok = 1;
-        } else if (mod.n_feat != cfg.dim) {
-            printf("moderation: skipped (classifier dim=%d, model dim=%d — retrain needed)\n",
-                   mod.n_feat, cfg.dim);
-        }
-    }
     printf("dim=%d  hidden=%d  layers=%d  heads=%d  kv_heads=%d  vocab=%d  seq=%d\n\n",
            cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads,
            cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len);
 
     alloc_state(&s, &cfg);
-
-    // ---- Moderation-only mode ----
-    if (mod_only) {
-        if (!mod_ok) {
-            fprintf(stderr, "error: moderate.bin not loaded or dim mismatch\n");
-            return 1;
-        }
-        if (mod_text) {
-            // Single message passed on command line
-            moderate_message(mod_text, &cfg, &w, &tok, &mod);
-        } else {
-            // Interactive moderation REPL
-            char line[2048];
-            printf("Moderation mode. Type messages to score (blank line to quit).\n\n");
-            while (1) {
-                printf("> ");
-                fflush(stdout);
-                if (!fgets(line, sizeof(line), stdin)) break;
-                line[strcspn(line, "\n")] = '\0';
-                if (line[0] == '\0') break;
-                moderate_message(line, &cfg, &w, &tok, &mod);
-                printf("\n");
-            }
-        }
-        free_state(&s);
-        free(data);
-        return 0;
-    }
 
     uint32_t rng = (uint32_t)time(NULL);
 
@@ -735,7 +604,7 @@ int main(int argc, char **argv) {
         for (; pos < cfg.seq_len; pos++) {                                    \
             int _cur    = (pos < pos_base + _np) ? _tokens[pos - pos_base]   \
                                                   : _next;                   \
-            float *_log = forward(&cfg, &w, &s, _cur, pos, 0);               \
+            float *_log = forward(&cfg, &w, &s, _cur, pos);               \
             if (pos < pos_base + _np - 1) continue;                          \
             _next = (_temp == 0.0f) ? argmax(_log, cfg.vocab_size)           \
                                     : sample(_log, cfg.vocab_size,            \
@@ -759,7 +628,7 @@ int main(int argc, char **argv) {
             int _tokens[4096];
             int _np = encode(&tok, sys_turn, _tokens, 4095);
             for (int i = 0; i < _np && pos < cfg.seq_len; i++, pos++)
-                forward(&cfg, &w, &s, _tokens[i], pos, 0);
+                forward(&cfg, &w, &s, _tokens[i], pos);
             pos_base = pos;
         }
 
@@ -789,8 +658,6 @@ int main(int argc, char **argv) {
                      "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                      user_input);
 
-            if (mod_ok) moderate_message(user_input, &cfg, &w, &tok, &mod);
-
             printf("Assistant: ");
             fflush(stdout);
             GENERATE(turn_buf, max_steps, temperature);
@@ -800,7 +667,7 @@ int main(int argc, char **argv) {
             int _etok[16];
             int _en = encode(&tok, end_turn, _etok, 15);
             for (int i = 0; i < _en && pos < cfg.seq_len; i++, pos++)
-                forward(&cfg, &w, &s, _etok[i], pos, 0);
+                forward(&cfg, &w, &s, _etok[i], pos);
             pos_base = pos;
 
             printf("\n\n");
