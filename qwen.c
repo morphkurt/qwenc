@@ -593,15 +593,22 @@ static int load_model(const char *path, Config *cfg, Weights *w,
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s model.bin [prompt] [temperature] [steps]\n"
-                        "       %s model.bin                    # interactive chat\n",
-                        argv[0], argv[0]);
+                        "       %s model.bin                    # interactive chat\n"
+                        "       %s model.bin --spellcheck       # spell+grammar REPL\n",
+                        argv[0], argv[0], argv[0]);
         return 1;
     }
     const char *model_path  = argv[1];
-    int         interactive = (argc == 2);
-    const char *prompt      = (argc > 2) ? argv[2] : NULL;
-    float       temperature = argc > 3 ? atof(argv[3]) : 0.7f;
+    int         spellcheck  = (argc >= 3 && strcmp(argv[2], "--spellcheck") == 0);
+    int         interactive = (argc == 2) || spellcheck;
+    const char *prompt      = (!spellcheck && argc > 2) ? argv[2] : NULL;
+    float       temperature = spellcheck ? 0.0f : (argc > 3 ? atof(argv[3]) : 0.7f);
     int         max_steps   = argc > 4 ? atoi(argv[4]) : 512;
+    const char *sys_prompt  = spellcheck
+        ? "You are a spell and grammar checker. When given text, respond with ONLY "
+          "the corrected version. No explanation, no 'Here is', no preamble, no "
+          "commentary. Output the corrected text and absolutely nothing else."
+        : "You are a helpful assistant.";
 
     Config    cfg;
     Weights   w;
@@ -648,9 +655,9 @@ int main(int argc, char **argv) {
         // ---- Interactive multi-turn chat ----
         // Prime with system prompt; KV cache keeps full history.
         int pos = 0, pos_base = 0;
-        char sys_turn[256];
+        char sys_turn[512];
         snprintf(sys_turn, sizeof(sys_turn),
-                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+                 "<|im_start|>system\n%s<|im_end|>\n", sys_prompt);
         {
             int _tokens[4096];
             int _np = encode(&tok, sys_turn, _tokens, 4095);
@@ -659,12 +666,13 @@ int main(int argc, char **argv) {
             pos_base = pos;
         }
 
-        printf("Chat ready. Type your message (blank line to quit).\n\n");
+        printf(spellcheck ? "Spell+grammar check mode. Paste text, blank line to quit.\n\n"
+                          : "Chat ready. Type your message (blank line to quit).\n\n");
         char user_input[2048];
         char turn_buf[4096];
 
         while (1) {
-            printf("You: ");
+            printf(spellcheck ? "> " : "You: ");
             fflush(stdout);
             if (!fgets(user_input, sizeof(user_input), stdin)) break;
             user_input[strcspn(user_input, "\n")] = '\0';
@@ -685,8 +693,7 @@ int main(int argc, char **argv) {
                      "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                      user_input);
 
-            printf("Assistant: ");
-            fflush(stdout);
+            if (!spellcheck) { printf("Assistant: "); fflush(stdout); }
             GENERATE(turn_buf, max_steps, temperature);
 
             // Encode and fast-forward the EOS/im_end that closes assistant turn
