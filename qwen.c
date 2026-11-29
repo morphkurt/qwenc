@@ -5,6 +5,9 @@
 // Export: python3 export.py qwen2.5-0.5b.bin
 // Run:    ./qwen qwen2.5-0.5b.bin "Once upon a time" 0.0 200
 
+#ifdef __linux__
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
