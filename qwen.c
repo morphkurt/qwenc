@@ -25,7 +25,11 @@ typedef struct {
 typedef struct { int8_t *data; float *scales; } Q8Mat;
 
 #define Q4_GROUP 32
-typedef struct { uint8_t *data; float *scales; } Q4Mat;
+typedef struct {
+    uint8_t  *data;    // nibble-packed: 2 int4 per byte
+    float    *scales;  // per-group float scale (maxabs / 7)
+    int32_t  *gsums;   // per-group sum of int8 weights (for vpdpbusd correction)
+} Q4Mat;
 
 typedef struct {
     uint16_t *embed;     // (vocab_size, dim)
@@ -315,11 +319,14 @@ static void matmul_q8_avx512(float *out, const float *x,
 // Packing: each byte = { low_nibble: weight[2i]+8, high_nibble: weight[2i+1]+8 }
 // Scale: one float per Q4_GROUP weights (per group, not per row)
 
-typedef void (*matmulq4_fn_t)(float*, const float*, const uint8_t*, const float*, int, int);
+// gsums: per-group sum of int8 weights; used by VNNI kernel for activation-offset correction
+typedef void (*matmulq4_fn_t)(float*, const float*, const uint8_t*, const float*, const int32_t*, int, int);
 static matmulq4_fn_t matmulq4_dispatch = NULL;
 
 static void matmul_q4_scalar(float *out, const float *x,
-                              const uint8_t *W, const float *scales, int n, int d) {
+                              const uint8_t *W, const float *scales,
+                              const int32_t *gsums, int n, int d) {
+    (void)gsums;
     int gpg = n / Q4_GROUP;
     for (int i = 0; i < d; i++) {
         const uint8_t *row = W + (size_t)i * (n / 2);
@@ -340,29 +347,28 @@ static void matmul_q4_scalar(float *out, const float *x,
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-// Process one group (Q4_GROUP=32 weights, 16 packed bytes) with 2×AVX-512 iterations.
-// Each byte holds {lo_nibble=w[2i]+8, hi_nibble=w[2i+1]+8}.
-// Unpack: interleave lo/hi bytes → restore original order → subtract 8 → convert to float.
+// Reusable buffer for dynamically quantized uint8 activations (VNNI W8A8 path)
+static uint8_t g_xq_buf[16384];
+
+// Float path: unpack nibbles → fp32 weights → fmadd
 __attribute__((target("avx512f")))
 static void matmul_q4_avx512(float *out, const float *x,
-                              const uint8_t *W, const float *scales, int n, int d) {
+                              const uint8_t *W, const float *scales,
+                              const int32_t *gsums, int n, int d) {
+    (void)gsums;
     int gpg = n / Q4_GROUP;
     for (int i = 0; i < d; i++) {
-        const uint8_t *row   = W      + (size_t)i * (n / 2);
+        const uint8_t *row    = W      + (size_t)i * (n / 2);
         const float   *row_sc = scales + (size_t)i * gpg;
         __m512 acc = _mm512_setzero_ps();
         for (int g = 0; g < gpg; g++) {
-            __m128i packed = _mm_loadu_si128((const __m128i*)(row + g * (Q4_GROUP / 2)));
+            __m128i packed = _mm_loadu_si128((const __m128i*)(row + g * 16));
             __m512 sv = _mm512_set1_ps(row_sc[g]);
-            // extract low/high nibbles (unsigned 0-15) then interleave to restore order
             __m128i lo = _mm_and_si128(packed, _mm_set1_epi8(0x0F));
             __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(0x0F));
-            __m128i w0 = _mm_unpacklo_epi8(lo, hi);  // weights 0-15 interleaved
-            __m128i w1 = _mm_unpackhi_epi8(lo, hi);  // weights 16-31 interleaved
-            // subtract 8 → signed [-8, 7]
             __m128i b8 = _mm_set1_epi8(8);
-            w0 = _mm_sub_epi8(w0, b8);
-            w1 = _mm_sub_epi8(w1, b8);
+            __m128i w0 = _mm_sub_epi8(_mm_unpacklo_epi8(lo, hi), b8);
+            __m128i w1 = _mm_sub_epi8(_mm_unpackhi_epi8(lo, hi), b8);
             int base = g * Q4_GROUP;
             __m512 wf0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w0)), sv);
             __m512 wf1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(w1)), sv);
@@ -371,6 +377,60 @@ static void matmul_q4_avx512(float *out, const float *x,
         }
         out[i] = _mm512_reduce_add_ps(acc);
     }
+}
+
+// VNNI path: quantize x to uint8 once, then vpdpbusd per group.
+// vpdpbusd(src, a_u8, b_i8) += a_u8[4k]*b_i8[4k] + ... for each int32 lane.
+// Activation offset: xu = xq + 128 → correction = 128 * sum(w_i8 per group).
+__attribute__((target("avx512f,avx512vl,avx512vnni")))
+static void matmul_q4_vnni(float *out, const float *x,
+                            const uint8_t *W, const float *scales,
+                            const int32_t *gsums, int n, int d) {
+    int gpg = n / Q4_GROUP;
+    // Quantize x → int8, shift to uint8 (add 128 to handle negatives)
+    float x_max = 0.0f;
+    for (int j = 0; j < n; j++) { float v = fabsf(x[j]); if (v > x_max) x_max = v; }
+    float x_scale = x_max > 0.0f ? x_max / 127.0f : 1.0f;
+    float x_inv   = 1.0f / x_scale;
+    for (int j = 0; j < n; j++) {
+        float v = x[j] * x_inv;
+        int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+        if (q > 127) q = 127; else if (q < -127) q = -127;
+        g_xq_buf[j] = (uint8_t)(q + 128);
+    }
+    for (int i = 0; i < d; i++) {
+        const uint8_t *row    = W      + (size_t)i * (n / 2);
+        const float   *row_sc = scales + (size_t)i * gpg;
+        const int32_t *row_gs = gsums  + (size_t)i * gpg;
+        float acc_f = 0.0f;
+        for (int g = 0; g < gpg; g++) {
+            // Unpack Q4 nibbles → 32 int8 weights
+            __m128i packed = _mm_loadu_si128((const __m128i*)(row + g * 16));
+            __m128i b8 = _mm_set1_epi8(8);
+            __m128i lo = _mm_and_si128(packed, _mm_set1_epi8(0x0F));
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(0x0F));
+            __m128i w0 = _mm_sub_epi8(_mm_unpacklo_epi8(lo, hi), b8);
+            __m128i w1 = _mm_sub_epi8(_mm_unpackhi_epi8(lo, hi), b8);
+            __m256i wg = _mm256_set_m128i(w1, w0);  // 32 int8 weights
+            // Load 32 uint8 activations for this group
+            __m256i ag = _mm256_loadu_si256((const __m256i*)(g_xq_buf + g * Q4_GROUP));
+            // vpdpbusd: 32 × (uint8 × int8) → 8 int32
+            __m256i vacc = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ag, wg);
+            // Horizontal sum of 8 int32 → 1 int32
+            __m256i h = _mm256_hadd_epi32(vacc, vacc);
+            h = _mm256_hadd_epi32(h, h);
+            int32_t dot = _mm_cvtsi128_si32(_mm_add_epi32(
+                _mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
+            // Correct for the +128 shift: dot(xu,w) = dot(xq,w) + 128*sum(w)
+            dot -= 128 * row_gs[g];
+            acc_f += (float)dot * row_sc[g] * x_scale;
+        }
+        out[i] = acc_f;
+    }
+}
+
+static int cpu_has_avx512vnni(void) {
+    return __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vl");
 }
 #endif
 
@@ -392,8 +452,8 @@ static void cpu_init(void) {
     if (cpu_has_avx512()) {
         matmul_dispatch   = matmul_avx512;
         matmulq8_dispatch = matmul_q8_avx512;
-        matmulq4_dispatch = matmul_q4_avx512;
-        printf("matmul: AVX-512\n"); return;
+        matmulq4_dispatch = cpu_has_avx512vnni() ? matmul_q4_vnni : matmul_q4_avx512;
+        printf("matmul: AVX-512%s\n", cpu_has_avx512vnni() ? "+VNNI" : ""); return;
     }
     if (cpu_has_avx2()) {
         matmul_dispatch   = matmul_avx2;
@@ -411,10 +471,10 @@ static void cpu_init(void) {
 // Unified dispatch: selects fp16 / Q8 / Q4 based on g_quant
 static inline void mm(float *out, const float *x,
                       const uint16_t *W16,
-                      const int8_t   *W8,  const float *s8,
-                      const uint8_t  *W4,  const float *s4,
+                      const int8_t   *W8,  const float   *s8,
+                      const uint8_t  *W4,  const float   *s4,  const int32_t *gs4,
                       int n, int d) {
-    if (g_quant == 2) { matmulq4_dispatch(out, x, W4, s4, n, d); return; }
+    if (g_quant == 2) { matmulq4_dispatch(out, x, W4, s4, gs4, n, d); return; }
     if (g_quant == 1) { matmulq8_dispatch(out, x, W8, s8, n, d); return; }
     matmul_dispatch(out, x, W16, n, d);
 }
@@ -483,13 +543,14 @@ static void fp16_to_q8(Q8Mat *m, const uint16_t *src, int rows, int cols) {
 }
 
 static void fp16_to_q4(Q4Mat *m, const uint16_t *src, int rows, int cols) {
-    // cols must be divisible by Q4_GROUP
-    int gpg = cols / Q4_GROUP;   // groups per row
+    int gpg = cols / Q4_GROUP;
     m->data   = malloc((size_t)rows * cols / 2);
     m->scales = malloc((size_t)rows * gpg * sizeof(float));
-    if (!m->data || !m->scales) { fprintf(stderr, "OOM in fp16_to_q4\n"); exit(1); }
-    uint8_t *dp = m->data;
-    float   *sp = m->scales;
+    m->gsums  = malloc((size_t)rows * gpg * sizeof(int32_t));
+    if (!m->data || !m->scales || !m->gsums) { fprintf(stderr, "OOM in fp16_to_q4\n"); exit(1); }
+    uint8_t  *dp = m->data;
+    float    *sp = m->scales;
+    int32_t  *gp = m->gsums;
     for (int r = 0; r < rows; r++) {
         const uint16_t *row = src + (size_t)r * cols;
         for (int g = 0; g < gpg; g++) {
@@ -502,6 +563,7 @@ static void fp16_to_q4(Q4Mat *m, const uint16_t *src, int rows, int cols) {
             float scale = maxabs > 0.0f ? maxabs / 7.0f : 1.0f;
             *sp++ = scale;
             float inv = 1.0f / scale;
+            int32_t gsum = 0;
             for (int k = 0; k < Q4_GROUP; k += 2) {
                 float v0 = f16_to_f32(gw[k])   * inv;
                 float v1 = f16_to_f32(gw[k+1]) * inv;
@@ -509,8 +571,10 @@ static void fp16_to_q4(Q4Mat *m, const uint16_t *src, int rows, int cols) {
                 int q1 = (int)(v1 + (v1 >= 0.0f ? 0.5f : -0.5f));
                 q0 = q0 < -8 ? -8 : q0 > 7 ? 7 : q0;
                 q1 = q1 < -8 ? -8 : q1 > 7 ? 7 : q1;
+                gsum += q0 + q1;
                 *dp++ = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
             }
+            *gp++ = gsum;
         }
     }
 }
@@ -573,20 +637,24 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
 
         // QKV projections
         // Q4 scale stride per layer: rows_per_layer * (cols/Q4_GROUP)
+        // helper: Q4 scale/gsum offset = rows_so_far * (cols/Q4_GROUP)
         mm(s->q, s->xb,
            w->wq+(size_t)l*QD*D,
-           w->q8_wq.data+(size_t)l*QD*D,     w->q8_wq.scales+(size_t)l*QD,
-           w->q4_wq.data+(size_t)l*QD*D/2,   w->q4_wq.scales+(size_t)l*QD*(D/Q4_GROUP),
+           w->q8_wq.data+(size_t)l*QD*D,    w->q8_wq.scales+(size_t)l*QD,
+           w->q4_wq.data+(size_t)l*QD*D/2,  w->q4_wq.scales+(size_t)l*QD*(D/Q4_GROUP),
+                                             w->q4_wq.gsums +(size_t)l*QD*(D/Q4_GROUP),
            D, QD);
         mm(s->k, s->xb,
            w->wk+(size_t)l*KVD*D,
-           w->q8_wk.data+(size_t)l*KVD*D,    w->q8_wk.scales+(size_t)l*KVD,
-           w->q4_wk.data+(size_t)l*KVD*D/2,  w->q4_wk.scales+(size_t)l*KVD*(D/Q4_GROUP),
+           w->q8_wk.data+(size_t)l*KVD*D,   w->q8_wk.scales+(size_t)l*KVD,
+           w->q4_wk.data+(size_t)l*KVD*D/2, w->q4_wk.scales+(size_t)l*KVD*(D/Q4_GROUP),
+                                             w->q4_wk.gsums +(size_t)l*KVD*(D/Q4_GROUP),
            D, KVD);
         mm(s->v, s->xb,
            w->wv+(size_t)l*KVD*D,
-           w->q8_wv.data+(size_t)l*KVD*D,    w->q8_wv.scales+(size_t)l*KVD,
-           w->q4_wv.data+(size_t)l*KVD*D/2,  w->q4_wv.scales+(size_t)l*KVD*(D/Q4_GROUP),
+           w->q8_wv.data+(size_t)l*KVD*D,   w->q8_wv.scales+(size_t)l*KVD,
+           w->q4_wv.data+(size_t)l*KVD*D/2, w->q4_wv.scales+(size_t)l*KVD*(D/Q4_GROUP),
+                                             w->q4_wv.gsums +(size_t)l*KVD*(D/Q4_GROUP),
            D, KVD);
 
         // Add QKV biases (Qwen2 uses biases on Q, K, V)
@@ -638,8 +706,9 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
         // Output projection + residual
         mm(s->xb2, s->xb,
            w->wo+(size_t)l*D*QD,
-           w->q8_wo.data+(size_t)l*D*QD,     w->q8_wo.scales+(size_t)l*D,
-           w->q4_wo.data+(size_t)l*D*QD/2,   w->q4_wo.scales+(size_t)l*D*(QD/Q4_GROUP),
+           w->q8_wo.data+(size_t)l*D*QD,    w->q8_wo.scales+(size_t)l*D,
+           w->q4_wo.data+(size_t)l*D*QD/2,  w->q4_wo.scales+(size_t)l*D*(QD/Q4_GROUP),
+                                            w->q4_wo.gsums +(size_t)l*D*(QD/Q4_GROUP),
            QD, D);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
 
@@ -648,13 +717,15 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
 
         mm(s->hb, s->xb,
            w->w_gate+(size_t)l*HD*D,
-           w->q8_w_gate.data+(size_t)l*HD*D,    w->q8_w_gate.scales+(size_t)l*HD,
-           w->q4_w_gate.data+(size_t)l*HD*D/2,  w->q4_w_gate.scales+(size_t)l*HD*(D/Q4_GROUP),
+           w->q8_w_gate.data+(size_t)l*HD*D,   w->q8_w_gate.scales+(size_t)l*HD,
+           w->q4_w_gate.data+(size_t)l*HD*D/2, w->q4_w_gate.scales+(size_t)l*HD*(D/Q4_GROUP),
+                                               w->q4_w_gate.gsums +(size_t)l*HD*(D/Q4_GROUP),
            D, HD);
         mm(s->hb2, s->xb,
            w->w_up+(size_t)l*HD*D,
-           w->q8_w_up.data+(size_t)l*HD*D,    w->q8_w_up.scales+(size_t)l*HD,
-           w->q4_w_up.data+(size_t)l*HD*D/2,  w->q4_w_up.scales+(size_t)l*HD*(D/Q4_GROUP),
+           w->q8_w_up.data+(size_t)l*HD*D,   w->q8_w_up.scales+(size_t)l*HD,
+           w->q4_w_up.data+(size_t)l*HD*D/2, w->q4_w_up.scales+(size_t)l*HD*(D/Q4_GROUP),
+                                             w->q4_w_up.gsums +(size_t)l*HD*(D/Q4_GROUP),
            D, HD);
 
         // SwiGLU: silu(gate) * up
@@ -665,8 +736,9 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
 
         mm(s->xb, s->hb,
            w->w_down+(size_t)l*D*HD,
-           w->q8_w_down.data+(size_t)l*D*HD,    w->q8_w_down.scales+(size_t)l*D,
-           w->q4_w_down.data+(size_t)l*D*HD/2,  w->q4_w_down.scales+(size_t)l*D*(HD/Q4_GROUP),
+           w->q8_w_down.data+(size_t)l*D*HD,   w->q8_w_down.scales+(size_t)l*D,
+           w->q4_w_down.data+(size_t)l*D*HD/2, w->q4_w_down.scales+(size_t)l*D*(HD/Q4_GROUP),
+                                               w->q4_w_down.gsums +(size_t)l*D*(HD/Q4_GROUP),
            HD, D);
         for (int i = 0; i < D; i++) s->x[i] += s->xb[i];
 
@@ -677,7 +749,7 @@ static float *forward(Config *cfg, Weights *w, RunState *s, int token, int pos) 
     mm(s->logits, s->x,
        w->lm_head,
        w->q8_lm_head.data, w->q8_lm_head.scales,
-       w->q4_lm_head.data, w->q4_lm_head.scales,
+       w->q4_lm_head.data, w->q4_lm_head.scales, w->q4_lm_head.gsums,
        D, cfg->vocab_size);
     return s->logits;
 }
