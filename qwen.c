@@ -1046,9 +1046,12 @@ int main(int argc, char **argv) {
         int _tokens[4096];                                                    \
         int _np = encode(&tok, (turn_text), _tokens, 4095);                  \
         int _next = 0, _done = 0;                                             \
+        struct timespec _t0, _t1; long _gen_toks = 0;                        \
         for (; pos < cfg.seq_len; pos++) {                                    \
             int _cur    = (pos < pos_base + _np) ? _tokens[pos - pos_base]   \
                                                   : _next;                   \
+            int _is_gen = (pos >= pos_base + _np - 1);                       \
+            if (_is_gen && _gen_toks == 0) clock_gettime(CLOCK_MONOTONIC, &_t0); \
             float *_log = forward(&cfg, &w, &s, _cur, pos);               \
             if (pos < pos_base + _np - 1) continue;                          \
             _next = (_temp == 0.0f) ? argmax(_log, cfg.vocab_size)           \
@@ -1057,7 +1060,15 @@ int main(int argc, char **argv) {
             if (_next == tok.eos_id) { _done = 1; pos++; break; }            \
             char _buf[64]; decode_token(&tok, _next, _buf, sizeof(_buf));    \
             printf("%s", _buf); fflush(stdout);                               \
+            _gen_toks++;                                                       \
             if (++_done >= (_max_steps)) { _done = 0; pos++; break; }        \
+        }                                                                     \
+        if (_gen_toks > 0) {                                                  \
+            clock_gettime(CLOCK_MONOTONIC, &_t1);                             \
+            double _secs = (_t1.tv_sec - _t0.tv_sec) +                       \
+                           (_t1.tv_nsec - _t0.tv_nsec) * 1e-9;               \
+            fprintf(stderr, "\n%.1f tok/s  (%ld tokens, %.2fs)\n",           \
+                    _gen_toks / _secs, _gen_toks, _secs);                    \
         }                                                                     \
         pos_base = pos;                                                       \
     } while(0)
