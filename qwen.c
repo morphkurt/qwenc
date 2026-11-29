@@ -295,6 +295,9 @@ static void matmul_q8_scalar(float *out, const float *x,
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+// Reusable buffer for dynamically quantized uint8 activations (VNNI W8A8 path)
+static uint8_t g_xq_buf[16384];
+
 __attribute__((target("avx512f")))
 static void matmul_q8_avx512(float *out, const float *x,
                               const int8_t *W, const float *scales,
@@ -389,9 +392,6 @@ static void matmul_q4_scalar(float *out, const float *x,
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-// Reusable buffer for dynamically quantized uint8 activations (VNNI W8A8 path)
-static uint8_t g_xq_buf[16384];
-
 // Float path: unpack nibbles → fp32 weights → fmadd
 __attribute__((target("avx512f")))
 static void matmul_q4_avx512(float *out, const float *x,
